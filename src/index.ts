@@ -2,7 +2,7 @@
 
 import { ThreadsMCPServer } from './server.js';
 import { ThreadsClient } from './client/threads-client.js';
-import { OAuthServer } from './auth/oauth-server.js';
+import { OAuthServer, parseOAuthServerConfig } from './auth/oauth-server.js';
 
 async function main() {
   // Check for OAuth credentials first (new preferred method)
@@ -26,7 +26,11 @@ async function main() {
       const oauthServer = new OAuthServer({
         appId,
         appSecret,
+        ...parseOAuthServerConfig(process.env),
       });
+      console.error(
+        `🔗 OAuth redirect URI (must be registered in your Meta app): ${oauthServer.redirectUri}`
+      );
 
       console.error('🔍 Checking for existing authentication...');
       const tokenManager = await oauthServer.getTokenManager();

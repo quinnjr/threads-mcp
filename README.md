@@ -59,8 +59,8 @@ Before you begin, you'll need:
 1. **Create a Meta App**
    - Visit [Meta for Developers](https://developers.facebook.com/)
    - Create a new app and add the Threads API product
-   - Add OAuth redirect URI: `http://localhost:48810/callback`
-   - Get your **App ID** and **App Secret**
+   - Add OAuth redirect URI: `https://threads-mcp.meta:48810/callback` (Threads requires HTTPS and rejects `localhost`; see the [OAuth Setup Guide](docs/OAUTH_SETUP.md#step-3-configure-https-for-the-redirect-uri))
+   - Get your **Threads App ID** and **Threads App Secret**
 
 2. **Configure Claude Desktop**
    - Add to your Claude Desktop config with just your App ID and Secret
@@ -114,7 +114,10 @@ The simplest way is to let the server handle OAuth automatically:
       "args": ["-y", "@pegasusheavy/threads-mcp"],
       "env": {
         "THREADS_APP_ID": "your-app-id",
-        "THREADS_APP_SECRET": "your-app-secret"
+        "THREADS_APP_SECRET": "your-app-secret",
+        "THREADS_OAUTH_HOST": "threads-mcp.meta",
+        "THREADS_TLS_CERT": "/path/to/threads-mcp.meta.pem",
+        "THREADS_TLS_KEY": "/path/to/threads-mcp.meta-key.pem"
       }
     }
   }

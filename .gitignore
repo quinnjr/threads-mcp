@@ -114,3 +114,7 @@ ehthumbs_vista.db
 
 # Diagnostic reports
 report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
+
+# Local OAuth artifacts (Threads OAuth callback over HTTPS)
+.threads-token.json
+*.pem

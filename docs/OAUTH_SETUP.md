@@ -26,23 +26,50 @@ The easiest way to use Threads MCP Server is to let it handle OAuth automaticall
 1. In your app dashboard, click **"Add Products"**
 2. Find **"Threads"** and click **"Set Up"**
 
-### Step 3: Configure OAuth Redirect URI
+### Step 3: Configure HTTPS for the Redirect URI
 
-1. Go to **Threads** → **Settings** in your app dashboard
-2. Under **"OAuth Redirect URIs"**, add:
-   ```
-   http://localhost:48810/callback
-   ```
-3. Click **"Save Changes"**
+Threads only accepts **HTTPS** redirect URIs and rejects `localhost`, so the callback server needs a local hostname and a certificate.
 
-⚠️ **Important**: The port number must be exactly **48810**
+1. Map the hostname to loopback in `/etc/hosts`:
+
+   ```
+   127.0.0.1   threads-mcp.meta
+   ```
+
+2. Create a self-signed certificate for it (keep the key out of version control):
+
+   ```bash
+   openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 \
+     -keyout threads-mcp.meta-key.pem -out threads-mcp.meta.pem \
+     -subj "/CN=threads-mcp.meta" -addext "subjectAltName=DNS:threads-mcp.meta"
+   ```
+
+3. Point the server at it through environment variables (see the snippets below):
+
+   ```
+   THREADS_OAUTH_HOST=threads-mcp.meta
+   THREADS_TLS_CERT=/path/to/threads-mcp.meta.pem
+   THREADS_TLS_KEY=/path/to/threads-mcp.meta-key.pem
+   ```
+
+4. Go to **Use cases** → **Threads** → **Settings** → **Client OAuth Settings** in your app dashboard
+5. Under **valid OAuth redirect URIs**, add:
+   ```
+   https://threads-mcp.meta:48810/callback
+   ```
+   **Click the dropdown suggestion** so the value gets a grey highlight before saving; otherwise the dashboard silently drops it.
+6. Click **Save**
+
+⚠️ **Important**: The port must be **48810** unless `THREADS_OAUTH_PORT` is set, and your browser must trust the certificate (add it to the browser's trust store, or click through the warning once).
 
 ### Step 4: Get Your App Credentials
 
-1. Go to **Settings** → **Basic**
+1. Go to **Use cases** → **Threads** → **Settings**
 2. Note your:
-   - **App ID** - Your `THREADS_APP_ID`
-   - **App Secret** - Your `THREADS_APP_SECRET` (click "Show")
+   - **Threads App ID** - Your `THREADS_APP_ID`
+   - **Threads App Secret** - Your `THREADS_APP_SECRET`
+
+   Use the Threads pair, not the regular **App ID** / **App Secret** under **Settings** → **Basic**: Meta issues both per app and only the Threads pair works with `graph.threads.net`.
 
 ⚠️ **Security Warning**: Never commit your App Secret to version control!
 
@@ -64,7 +91,10 @@ Add this configuration:
       "args": ["-y", "@pegasusheavy/threads-mcp"],
       "env": {
         "THREADS_APP_ID": "your-app-id-here",
-        "THREADS_APP_SECRET": "your-app-secret-here"
+        "THREADS_APP_SECRET": "your-app-secret-here",
+        "THREADS_OAUTH_HOST": "threads-mcp.meta",
+        "THREADS_TLS_CERT": "/path/to/threads-mcp.meta.pem",
+        "THREADS_TLS_KEY": "/path/to/threads-mcp.meta-key.pem"
       }
     }
   }
@@ -181,7 +211,7 @@ The server requests these OAuth scopes by default:
 
 ### "Invalid OAuth Redirect URI"
 
-**Solution**: Make sure you've added `http://localhost:48810/callback` to your Meta App's OAuth Redirect URIs. The port number **must be 48810**.
+**Solution**: Make sure you've added `https://threads-mcp.meta:48810/callback` to your Meta App's valid OAuth redirect URIs and **clicked the dropdown suggestion** before saving. Plain `http://localhost` URIs are rejected by Threads.
 
 ### "Invalid App ID or App Secret"
 
@@ -254,7 +284,7 @@ You can customize the port by setting the `THREADS_OAUTH_PORT` environment varia
 }
 ```
 
-Remember to update your Meta App's redirect URI to match: `http://localhost:YOUR_PORT/callback`
+Remember to update your Meta App's redirect URI to match: `https://threads-mcp.meta:YOUR_PORT/callback`
 
 ## Additional Resources
 

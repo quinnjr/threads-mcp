@@ -1,14 +1,100 @@
-import * as http from 'http';
-import { URL } from 'url';
-import { ThreadsOAuth, TokenManager, type StoredToken } from './oauth.js';
+import { exec } from 'child_process';
 import * as fs from 'fs/promises';
+import * as http from 'http';
+import * as https from 'https';
 import * as path from 'path';
+import { URL } from 'url';
+import { promisify } from 'util';
+import { ThreadsOAuth, TokenManager, type StoredToken } from './oauth.js';
 
 export interface OAuthServerConfig {
   appId: string;
   appSecret: string;
   port?: number;
+  /** Hostname Threads redirects back to. Must be registered in the Meta app dashboard. */
+  host?: string;
+  /** Overrides the derived redirect URI (for example behind an HTTPS tunnel). */
+  redirectUri?: string;
+  /** Enables HTTPS on the callback server. Threads only accepts HTTPS redirect URIs. */
+  tls?: OAuthTlsConfig;
   tokenStorePath?: string;
+  openBrowser?: (url: string) => Promise<void>;
+}
+
+export interface OAuthTlsConfig {
+  /** PEM file paths for the callback server's certificate and private key */
+  cert: string;
+  key: string;
+}
+
+/** Settings that can be supplied through environment variables. */
+export type OAuthServerEnvConfig = Pick<OAuthServerConfig, 'port' | 'host' | 'redirectUri' | 'tls'>;
+
+const DEFAULT_PORT = 48810; // High port number to avoid collisions
+const AUTH_TIMEOUT_MS = 5 * 60 * 1000;
+
+function deriveRedirectUri(config: { host: string; port: number; secure: boolean }): string {
+  return `${config.secure ? 'https' : 'http'}://${config.host}:${config.port}/callback`;
+}
+
+function toError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error));
+}
+
+/**
+ * Read the callback server settings from the environment.
+ *
+ * THREADS_OAUTH_PORT    Listen port (default 48810)
+ * THREADS_OAUTH_HOST     Hostname in the redirect URI (default localhost)
+ * THREADS_TLS_CERT/KEY   PEM files; when set, the callback server speaks HTTPS
+ * THREADS_REDIRECT_URI   Full override of the redirect URI
+ */
+export function parseOAuthServerConfig(env: NodeJS.ProcessEnv): OAuthServerEnvConfig {
+  let port = DEFAULT_PORT;
+  const portValue = env.THREADS_OAUTH_PORT;
+  if (portValue) {
+    port = Number(portValue);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(
+        `THREADS_OAUTH_PORT must be an integer between 1 and 65535, got "${portValue}"`
+      );
+    }
+  }
+
+  const cert = env.THREADS_TLS_CERT;
+  const key = env.THREADS_TLS_KEY;
+  if (!cert !== !key) {
+    throw new Error('THREADS_TLS_CERT and THREADS_TLS_KEY must be set together');
+  }
+
+  const host = env.THREADS_OAUTH_HOST || 'localhost';
+  const tls = cert && key ? { cert, key } : undefined;
+
+  return {
+    port,
+    host,
+    redirectUri: env.THREADS_REDIRECT_URI || deriveRedirectUri({ host, port, secure: !!tls }),
+    tls,
+  };
+}
+
+const execAsync = promisify(exec);
+
+async function openUrlInSystemBrowser(url: string): Promise<void> {
+  const platform = process.platform;
+
+  try {
+    if (platform === 'darwin') {
+      await execAsync(`open "${url}"`);
+    } else if (platform === 'win32') {
+      await execAsync(`start "" "${url}"`);
+    } else {
+      // Linux/Unix
+      await execAsync(`xdg-open "${url}"`);
+    }
+  } catch {
+    // Browser opening failed, user will need to copy URL manually
+  }
 }
 
 /**
@@ -17,21 +103,38 @@ export interface OAuthServerConfig {
  */
 export class OAuthServer {
   private oauth: ThreadsOAuth;
-  private server: http.Server | null = null;
-  private port: number;
+  private server: http.Server | https.Server | null = null;
+  private readonly port: number;
+  private readonly host: string;
+  private readonly tls: OAuthTlsConfig | null;
+  /** The redirect URI that must be registered in the Meta app dashboard. */
+  readonly redirectUri: string;
   private tokenStorePath: string;
+  private readonly openBrowser: (url: string) => Promise<void>;
+  private authTimeout: NodeJS.Timeout | null = null;
+  private serverClosed: Promise<void> = Promise.resolve();
   private resolveAuth: ((token: StoredToken) => void) | null = null;
   private rejectAuth: ((error: Error) => void) | null = null;
 
   constructor(config: OAuthServerConfig) {
-    this.port = config.port || 48810; // High port number to avoid collisions
+    this.port = config.port ?? DEFAULT_PORT;
+    this.host = config.host ?? 'localhost';
+    this.tls = config.tls ?? null;
     this.tokenStorePath = config.tokenStorePath || path.join(process.cwd(), '.threads-token.json');
+    this.redirectUri =
+      config.redirectUri ??
+      deriveRedirectUri({ host: this.host, port: this.port, secure: this.tls !== null });
+    this.openBrowser = config.openBrowser ?? openUrlInSystemBrowser;
 
     this.oauth = new ThreadsOAuth({
       appId: config.appId,
       appSecret: config.appSecret,
-      redirectUri: `http://localhost:${this.port}/callback`,
+      redirectUri: this.redirectUri,
     });
+  }
+
+  private get protocol(): 'http' | 'https' {
+    return this.tls ? 'https' : 'http';
   }
 
   /**
@@ -53,16 +156,31 @@ export class OAuthServer {
       console.error('🔐 No valid token found - starting OAuth authentication...');
     }
 
-    console.error('📡 Starting local OAuth callback server on http://localhost:' + this.port);
+    console.error(
+      `📡 Starting local OAuth callback server on ${this.protocol}://127.0.0.1:${this.port}`
+    );
+    console.error(`🔗 Redirect URI: ${this.redirectUri}`);
     console.error('🌐 Your browser will open automatically for Threads authorization...');
+
+    const tlsOptions = await this.loadTlsOptions();
 
     return new Promise((resolve, reject) => {
       this.resolveAuth = resolve;
       this.rejectAuth = reject;
 
-      this.server = http.createServer((req, res) => this.handleRequest(req, res));
-
-      this.server.listen(this.port, async () => {
+      const handler = (req: http.IncomingMessage, res: http.ServerResponse) =>
+        this.handleRequest(req, res);
+      this.server = tlsOptions
+        ? https.createServer(tlsOptions, handler)
+        : http.createServer(handler);
+      // A port clash surfaces here; without a listener the promise would hang until the timeout
+      this.server.once('error', (error) => this.settle({ error }));
+      // Loopback only: the authorizing browser runs locally and the callback carries the auth code
+      this.server.listen(this.port, '127.0.0.1', async () => {
+        this.authTimeout = setTimeout(
+          () => this.settle({ error: new Error('Authentication timeout after 5 minutes') }),
+          AUTH_TIMEOUT_MS
+        );
         try {
           const authUrl = this.oauth.getAuthorizationUrl(
             [
@@ -97,21 +215,65 @@ export class OAuthServer {
           // Try to open browser
           await this.openBrowser(authUrl);
         } catch (error) {
-          this.rejectAuth?.(error as Error);
+          this.settle({ error: toError(error) });
         }
       });
-
-      // Timeout after 5 minutes
-      setTimeout(
-        () => {
-          if (this.server) {
-            this.server.close();
-            this.rejectAuth?.(new Error('Authentication timeout after 5 minutes'));
-          }
-        },
-        5 * 60 * 1000
-      );
     });
+  }
+
+  /**
+   * Stop the callback server and fail any authentication that is still waiting on it.
+   */
+  async stop(): Promise<void> {
+    this.settle({ error: new Error('OAuth server stopped') });
+    await this.serverClosed;
+  }
+
+  /**
+   * Settle the pending authentication exactly once and tear down the callback server.
+   * Every exit path (callback, denial, listen error, timeout, stop) goes through here.
+   */
+  private settle(result: { token: StoredToken } | { error: Error }): void {
+    if (this.authTimeout) {
+      clearTimeout(this.authTimeout);
+      this.authTimeout = null;
+    }
+    const server = this.server;
+    this.server = null;
+    if (server) {
+      this.serverClosed = new Promise((resolve) => {
+        server.close(() => resolve());
+        // Browsers keep the success page's keep-alive socket open; do not wait on it
+        server.closeAllConnections?.();
+      });
+    }
+
+    const resolve = this.resolveAuth;
+    const reject = this.rejectAuth;
+    this.resolveAuth = null;
+    this.rejectAuth = null;
+    if ('token' in result) {
+      resolve?.(result.token);
+    } else {
+      reject?.(result.error);
+    }
+  }
+
+  private async loadTlsOptions(): Promise<https.ServerOptions | undefined> {
+    if (!this.tls) {
+      return undefined;
+    }
+    try {
+      const [cert, key] = await Promise.all([
+        fs.readFile(this.tls.cert),
+        fs.readFile(this.tls.key),
+      ]);
+      return { cert, key };
+    } catch (error) {
+      throw new Error(
+        `Failed to load TLS files for the OAuth callback server: ${toError(error).message}`
+      );
+    }
   }
 
   /**
@@ -128,7 +290,7 @@ export class OAuthServer {
    * Handle HTTP requests to the OAuth callback server
    */
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const url = new URL(req.url || '', `http://localhost:${this.port}`);
+    const url = new URL(req.url || '', `${this.protocol}://${this.host}:${this.port}`);
 
     if (url.pathname === '/callback') {
       const code = url.searchParams.get('code');
@@ -137,16 +299,14 @@ export class OAuthServer {
       if (error) {
         res.writeHead(400, { 'Content-Type': 'text/html' });
         res.end(this.getErrorPage(error));
-        this.server?.close();
-        this.rejectAuth?.(new Error(`OAuth error: ${error}`));
+        this.settle({ error: new Error(`OAuth error: ${error}`) });
         return;
       }
 
       if (!code) {
         res.writeHead(400, { 'Content-Type': 'text/html' });
         res.end(this.getErrorPage('No authorization code received'));
-        this.server?.close();
-        this.rejectAuth?.(new Error('No authorization code received'));
+        this.settle({ error: new Error('No authorization code received') });
         return;
       }
 
@@ -181,42 +341,16 @@ export class OAuthServer {
         res.writeHead(200, { 'Content-Type': 'text/html' });
         res.end(this.getSuccessPage());
 
-        this.server?.close();
-        this.resolveAuth?.(token);
+        this.settle({ token });
       } catch (error) {
         console.error('❌ Authentication failed:', error);
         res.writeHead(500, { 'Content-Type': 'text/html' });
         res.end(this.getErrorPage((error as Error).message));
-        this.server?.close();
-        this.rejectAuth?.(error as Error);
+        this.settle({ error: toError(error) });
       }
     } else {
       res.writeHead(404, { 'Content-Type': 'text/plain' });
       res.end('Not Found');
-    }
-  }
-
-  /**
-   * Open browser to authorization URL
-   */
-  private async openBrowser(url: string): Promise<void> {
-    const { exec } = await import('child_process');
-    const { promisify } = await import('util');
-    const execAsync = promisify(exec);
-
-    const platform = process.platform;
-
-    try {
-      if (platform === 'darwin') {
-        await execAsync(`open "${url}"`);
-      } else if (platform === 'win32') {
-        await execAsync(`start "" "${url}"`);
-      } else {
-        // Linux/Unix
-        await execAsync(`xdg-open "${url}"`);
-      }
-    } catch {
-      // Browser opening failed, user will need to copy URL manually
     }
   }
 
